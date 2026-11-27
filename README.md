@@ -69,6 +69,8 @@ g++ -std=c++17 -O2 -Isrc src/game.cpp -o build/game.exe -lgdi32 -luser32
 | `M` | 小地图开关 |
 | `Esc` | 退出 |
 
+> 靠近门时标题栏会提示 `[Space] open door`；门开合需要约 1.2 秒，开到一定程度才能通过。
+
 实现要点：
 
 - **Win32 窗口 + DIB**：引擎渲染到 `fb`，每帧转 BGRA 后 `SetDIBitsToDevice` 上屏；无 SDL/OpenGL 依赖。

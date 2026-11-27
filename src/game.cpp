@@ -54,6 +54,20 @@ double nowSeconds() {
 
 bool keyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
+// Edge-triggered key state, polled every frame. Polling (rather than WM_KEYDOWN)
+// keeps interaction working even when the console window owns the keyboard focus.
+struct KeyEdge {
+    bool prev = false;
+    bool pressed(int vk) {
+        const bool now = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        const bool hit = now && !prev;
+        prev = now;
+        return hit;
+    }
+};
+
+KeyEdge g_spaceKey, g_mapKey, g_escKey;
+
 bool blockedAt(double x, double y) {
     const double r = 0.22;
     for (int i = 0; i < 4; ++i) {
@@ -81,17 +95,24 @@ void updateDoors(double dt) {
     }
 }
 
+// Returns the nearest door that is close to the player and roughly in front.
 int doorInFront() {
-    const double reach = 1.4;
-    int cx = int(std::floor(g_cam.pos.x + g_cam.dir.x * reach));
-    int cy = int(std::floor(g_cam.pos.y + g_cam.dir.y * reach));
-    int di = g_scene.map.doorAt(cx, cy);
-    if (di < 0) {
-        cx = int(std::floor(g_cam.pos.x + g_cam.dir.x * 0.8));
-        cy = int(std::floor(g_cam.pos.y + g_cam.dir.y * 0.8));
-        di = g_scene.map.doorAt(cx, cy);
+    int best = -1;
+    double bestDist = 1e9;
+    for (size_t i = 0; i < g_scene.map.doors.size(); ++i) {
+        const rc::Door& d = g_scene.map.doors[i];
+        const rc::Vec2 center{d.x + 0.5, d.y + 0.5};
+        const rc::Vec2 v = center - g_cam.pos;
+        const double dist = std::sqrt(v.x * v.x + v.y * v.y);
+        if (dist > 1.9 || dist < 1e-6) continue;
+        const double facing = (v.x * g_cam.dir.x + v.y * g_cam.dir.y) / dist;
+        if (facing < 0.25) continue; // must be roughly ahead of the player
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = int(i);
+        }
     }
-    return di;
+    return best;
 }
 
 void toggleDoor() {
@@ -104,13 +125,19 @@ void toggleDoor() {
     else if (d.state == 3) d.state = 1;
 }
 
+// Screen-right unit vector. `plane` already points at the right edge, so this is
+// just a normalization; rotating it again would give -dir (the W/S axis).
+rc::Vec2 strafeRight(const rc::Camera& c) {
+    rc::Vec2 r = c.plane;
+    const double l = std::sqrt(r.x * r.x + r.y * r.y);
+    return (l > 1e-9) ? r * (1.0 / l) : rc::Vec2{0, 0};
+}
+
 void moveCamera(double dt) {
     double speed = 3.0;
     if (keyDown(VK_SHIFT)) speed *= 1.8;
 
-    rc::Vec2 right{-g_cam.plane.y, g_cam.plane.x};
-    const double rl = std::sqrt(right.x * right.x + right.y * right.y);
-    if (rl > 1e-9) right = right * (1.0 / rl);
+    const rc::Vec2 right = strafeRight(g_cam);
 
     rc::Vec2 wish{0, 0};
     if (keyDown('W')) wish = wish + g_cam.dir;
@@ -123,6 +150,34 @@ void moveCamera(double dt) {
         wish = wish * (1.0 / wl);
         tryMove(wish * (speed * dt));
     }
+}
+
+// Headless diagnostic: verifies the strafe axis and the door interaction path
+// using the same functions the game loop uses.
+void runProbe() {
+    g_cam.pos = {9.5, 10.6};
+    g_cam.dir = rc::fromAngle(-kPi / 2.0);
+    g_cam.plane = rc::Vec2(-g_cam.dir.y, g_cam.dir.x) * kPlane;
+
+    const rc::Vec2 r = strafeRight(g_cam);
+    std::printf("strafe right = (%.3f, %.3f)   expect (1.000, 0.000) facing north\n", r.x, r.y);
+
+    const int di = doorInFront();
+    std::printf("door in front = %d\n", di);
+
+    const rc::RayHit before = rc::castRay(g_scene.map, g_cam, 0.0);
+    std::printf("ray before : hit=%d door=%d dist=%.3f\n", int(before.hit), int(before.isDoor),
+                before.dist);
+
+    toggleDoor();
+    for (int i = 0; i < 10; ++i) updateDoors(0.2);
+
+    const rc::RayHit after = rc::castRay(g_scene.map, g_cam, 0.0);
+    std::printf("ray after  : hit=%d door=%d dist=%.3f\n", int(after.hit), int(after.isDoor),
+                after.dist);
+
+    const bool ok = di >= 0 && before.isDoor && !after.isDoor && after.dist > before.dist + 2.0;
+    std::printf("%s\n", ok ? "PROBE OK" : "PROBE FAILED");
 }
 
 void lookWithMouse() {
@@ -202,11 +257,13 @@ void blit() {
 }
 
 void updateTitle(double fps) {
-    char buf[256];
+    char hint[64] = "";
+    if (doorInFront() >= 0) std::snprintf(hint, sizeof(hint), "  |  [Space] open door");
+    char buf[320];
     std::snprintf(buf, sizeof(buf),
-                  "raycast-engine  |  W/S move  A/D strafe  mouse look  Space door  M map  "
-                  "Shift run  Esc quit  |  %.0f fps",
-                  fps);
+                  "raycast-engine  |  W/S move  A/D strafe  mouse look  M map  Shift run  "
+                  "Esc quit%s  |  %.0f fps",
+                  hint, fps);
     SetWindowTextA(g_hwnd, buf);
 }
 
@@ -222,14 +279,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == FALSE) captureMouse(false);
             return 0;
         case WM_KEYDOWN:
-            if (wp == VK_ESCAPE) {
-                g_quit = true;
-                PostQuitMessage(0);
-            } else if (wp == 'M') {
-                g_minimap = !g_minimap;
-            } else if (wp == VK_SPACE) {
-                toggleDoor();
-            }
+            if (wp == VK_ESCAPE) g_quit = true;
+            return 0;
+        case WM_SETFOCUS:
+            captureMouse(true);
             return 0;
         case WM_LBUTTONDOWN:
             captureMouse(true);
@@ -285,12 +338,15 @@ void shutdown() {
 
 int main(int argc, char** argv) {
     bool selftest = false;
+    bool probe = false;
     int maxFrames = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--selftest") {
             selftest = true;
             maxFrames = 1;
+        } else if (a == "--probe") {
+            probe = true;
         } else if (a == "--frames" && i + 1 < argc) {
             maxFrames = std::atoi(argv[++i]);
         }
@@ -320,6 +376,11 @@ int main(int argc, char** argv) {
     }
     g_scene.tex = rc::makeTextures();
 
+    if (probe) {
+        runProbe();
+        return 0;
+    }
+
     // start in the corridor, facing north
     g_cam.pos = {9.5, 16.2};
     g_cam.dir = rc::fromAngle(g_yaw);
@@ -341,6 +402,8 @@ int main(int argc, char** argv) {
 
     if (!hidden) {
         ShowWindow(g_hwnd, SW_SHOW);
+        SetForegroundWindow(g_hwnd);
+        SetFocus(g_hwnd);
         captureMouse(true);
     }
 
@@ -365,6 +428,11 @@ int main(int argc, char** argv) {
         moveCamera(dt);
         updateDoors(dt);
         lookWithMouse();
+
+        // polled (not WM_KEYDOWN) so interaction works regardless of focus
+        if (g_spaceKey.pressed(VK_SPACE)) toggleDoor();
+        if (g_mapKey.pressed('M')) g_minimap = !g_minimap;
+        if (GetForegroundWindow() == g_hwnd && g_escKey.pressed(VK_ESCAPE)) g_quit = true;
 
         g_opt.minimap = g_minimap;
         g_renderer->render(g_scene, g_cam, g_opt);
