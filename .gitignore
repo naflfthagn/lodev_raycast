@@ -1,0 +1,19 @@
+# build output
+build/
+*.exe
+*.o
+*.obj
+
+# raw frames (PPM); the curated PNG/GIF stay tracked
+out/frames/
+out/*.ppm
+
+# python
+__pycache__/
+*.pyc
+
+# editor / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
